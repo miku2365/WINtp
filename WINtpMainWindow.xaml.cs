@@ -20,7 +20,7 @@ public partial class WINtpMainWindow : Window
         var cl = WinForms.InputLanguage.CurrentInputLanguage.Culture;
         var en = !cl.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
         string[] modes = ["仅 NTP", "仅 HTTP", "NTP 和 HTTP"];
-        string[] syncModes = ["停止同步时间", "立即修改时间", "渐进加速优先(高精度)", "渐进加速优先"];
+        string[] syncModes = ["停止同步时间", "立即修改时间", "渐进校时(高精度)", "渐进校时(兼容)"];
         var secondText = "秒";
         var msText = "毫秒";
         var addText = "添加";
@@ -46,7 +46,7 @@ public partial class WINtpMainWindow : Window
             moreTbk.Text = "Get Help: ";
             modeTbk.Text = "Time Sync Protocol: ";
             modes = ["NTP Only", "HTTP Only", "NTP and HTTP"];
-            syncModes = ["Stop Time Sync", "Set Time Immediately", "Prefer Gradual Adjustment (High Precision)", "Prefer Gradual Adjustment"];
+            syncModes = ["Stop Time Sync", "Set Time Immediately", "Gradual Adjustment (High Precision)", "Gradual Adjustment (Compatible)"];
             secondText = "s";
             msText = "ms";
             addText = "Add";

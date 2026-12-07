@@ -1,6 +1,8 @@
-﻿# ignore
+# ignore
 bin/
 .vs/
 obj/
 *.csproj.user
 *.xml
+.orca/
+.planning/

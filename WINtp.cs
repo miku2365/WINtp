@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -18,6 +19,7 @@ using System.Windows;
 public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : System.ServiceProcess.ServiceBase
 {
     public const int ProgressiveDelay = 800;
+    private const int ProgressiveTimeout = 30000;
     public const int NtpRequestType = 0;
     public const int HttpRequestType = 1;
 #pragma warning disable SA1310 // Field names should not contain underscore
@@ -28,18 +30,29 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
 #pragma warning restore SA1310 // Field names should not contain underscore
     private static readonly string[] ServiceParamsArray = ["-k", "/k"];
     private static readonly string[] NormalParamsArray = ["-d", "/d"];
+    private static readonly TimeSpan MaximumTimeDeviation = TimeSpan.FromDays(1);
     private static readonly DateTime TimeOf1900 = new(1900, 1, 1, 0, 0, 0, 0, DateTimeKind.Utc);
     private static readonly Assembly Wintp = typeof(WINtp).Assembly;
     private static readonly string ConfigPath = $"{Wintp.Location}.json";
     private static bool permissionIsGranted = false;
-    private static SystemTime st;
-    private Timer? timer;
-    private int complete;
+    private readonly object serviceLock = new();
+    private readonly object timeUpdateLock = new();
+    private readonly HashSet<(string Host, bool IsNtp)> activeRequests = [];
+    private CancellationTokenSource? serviceCancellation;
 
     private enum WINtpError
     {
         NetworkConnection = -3,
         Timeout,
+        TimeUpdate,
+    }
+
+    private enum ProgressiveResult
+    {
+        Completed,
+        Unavailable,
+        TimedOut,
+        RestoreFailed,
     }
 
     private enum TOKEN_INFORMATION_CLASS
@@ -91,7 +104,8 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
             }
         }
 
-        using WINtp ntp = new(pConfig, (int)pConfig.NetworkTimeout);
+        int networkTimeout = pConfig.NetworkTimeout < 1 ? 5000 : (int)Math.Min(int.MaxValue, pConfig.NetworkTimeout);
+        using WINtp ntp = new(pConfig, networkTimeout);
         var userStarted = false;
         if (args is string[] argments && argments.Length > 0)
         {
@@ -101,7 +115,10 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
             }
             else if (NormalParamsArray.Contains(argments.LastOrDefault(), StringComparer.OrdinalIgnoreCase))
             {
-                ntp.LoadProfileOrGetNetworkTime(0);
+                if (!ntp.SynchronizeAsync(CancellationToken.None).GetAwaiter().GetResult())
+                {
+                    Environment.ExitCode = 1;
+                }
             }
             else
             {
@@ -121,7 +138,17 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
                 Console.Title = $"{asmName.Name} Logcat - Version: {asmName.Version}";
             }
 
-            ntp.LoadProfileOrGetNetworkTime(null);
+            using CancellationTokenSource cancellation = new();
+            var sync = Task.Run(() => ntp.SynchronizeAsync(cancellation.Token));
+            try
+            {
+                ntp.ShowWindow();
+            }
+            finally
+            {
+                cancellation.Cancel();
+                sync.GetAwaiter().GetResult();
+            }
         }
     }
 
@@ -152,15 +179,102 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
     protected override void OnStart(string[]? args)
     {
         base.OnStart(args);
-        this.LoadProfileOrGetNetworkTime(new object?[] { null });
-        LogPrintln("INFO: WINtp Service Started", 0);
+        lock (this.serviceLock)
+        {
+            CancellationTokenSource cancellation = new();
+            this.serviceCancellation = cancellation;
+            LogPrintln("INFO: WINtp Service Started", 0);
+            _ = Task.Run(() => this.RunServiceAsync(cancellation));
+        }
     }
 
     protected override void OnStop()
     {
-        LogPrintln("INFO: WINtp Service Stopped", 0);
-        this.timer?.Dispose();
+        lock (this.serviceLock)
+        {
+            this.serviceCancellation?.Cancel();
+            this.serviceCancellation = null;
+        }
+
+        lock (this.timeUpdateLock)
+        {
+            LogPrintln("INFO: WINtp Service Stopped", 0);
+        }
+
         base.OnStop();
+    }
+
+    private async Task RunServiceAsync(CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        Task<bool>? round = null;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (serviceConfig.Delay <= 0)
+            {
+                await this.SynchronizeAsync(token).ConfigureAwait(false);
+                await Task.Delay(3000, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                this.Stop();
+                return;
+            }
+
+            var interval = (long)decimal.Ceiling(Math.Min(int.MaxValue, serviceConfig.Delay) * 1000);
+            var clock = Stopwatch.StartNew();
+            var nextTick = interval;
+            round = Task.Run(() => this.SynchronizeAsync(token));
+            while (true)
+            {
+                long remaining;
+                while ((remaining = nextTick - clock.ElapsedMilliseconds) > 0)
+                {
+                    await Task.Delay((int)Math.Min(int.MaxValue, remaining), token).ConfigureAwait(false);
+                }
+
+                token.ThrowIfCancellationRequested();
+                if (round.IsCompleted)
+                {
+                    await round.ConfigureAwait(false);
+                    round = Task.Run(() => this.SynchronizeAsync(token));
+                }
+                else
+                {
+                    LogPrintln("INFO: TimeSync tick skipped; the previous round is still running.", 0);
+                }
+
+                // 保持启动时的时间基准；已经错过的触发点不补跑。
+                nextTick = (clock.ElapsedMilliseconds / interval + 1) * interval;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception e)
+        {
+            LogPrintln($"Service synchronization stopped unexpectedly: {e.Message}", WINtpError.TimeUpdate);
+            this.ExitCode = 1;
+            this.Stop();
+        }
+        finally
+        {
+            // 避免在停止线程的取消回调中释放取消源。
+            await Task.Yield();
+            if (round != null)
+            {
+                await round.ConfigureAwait(false);
+            }
+
+            lock (this.serviceLock)
+            {
+                if (this.serviceCancellation == cancellation)
+                {
+                    this.serviceCancellation = null;
+                }
+
+                cancellation.Dispose();
+            }
+        }
     }
 
     private static bool RequestPermission()
@@ -212,96 +326,84 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         return permissionIsGranted;
     }
 
-    private static bool SetSystemTimeUnstable(DateTime t)
+    private static ProgressiveResult SetSystemTimeUnstable(DateTime target, CancellationToken token)
     {
-        bool supported = true;
-        if (RequestPermission() && GetSystemTimeAdjustmentPrecise(out _, out ulong lpTimeIncrement, out _))
+        if (!RequestPermission() || !GetSystemTimeAdjustmentPrecise(out var original, out var increment, out var disabled))
         {
-            ulong timeAdjustment;
-            double tmpMs;
-            while ((tmpMs = DateTime.Now.Subtract(t).TotalMilliseconds) < 0)
-            {
-                var ms = Math.Abs(tmpMs);
-                if (ms < 3 * 1000)
-                {
-                    timeAdjustment = (ulong)(lpTimeIncrement / 1.5);
-                }
-                else
-                {
-                    timeAdjustment = lpTimeIncrement / ((ulong)(ms / 1000 * 0.95));
-                }
-
-                if (SetSystemTimeAdjustmentPrecise(timeAdjustment, false))
-                {
-                    Thread.Sleep(ProgressiveDelay);
-                    if (SetSystemTimeAdjustmentPrecise(0, true))
-                    {
-                        t = t.AddMilliseconds(ProgressiveDelay);
-                    }
-                }
-                else
-                {
-                    supported = false;
-                    break;
-                }
-            }
-        }
-        else
-        {
-            supported = false;
+            return ProgressiveResult.Unavailable;
         }
 
-        return supported;
+        return AdjustClock(target, token,
+            speedUp => SetSystemTimeAdjustmentPrecise(GetProgressiveIncrement(increment, speedUp), false),
+            () => SetSystemTimeAdjustmentPrecise(original, disabled));
     }
 
-    private static bool SetSystemTimeLegacy(DateTime t)
+    private static ProgressiveResult SetSystemTimeLegacy(DateTime target, CancellationToken token)
     {
-        bool supported = true;
-        if (RequestPermission() && GetSystemTimeAdjustment(out _, out uint lpTimeIncrement, out _))
+        if (!RequestPermission() || !GetSystemTimeAdjustment(out var original, out var increment, out var disabled))
         {
-            uint timeAdjustment;
-            double tmpMs;
-            while ((tmpMs = DateTime.Now.Subtract(t).TotalMilliseconds) < 0)
-            {
-                var ms = Math.Abs(tmpMs);
-                if (ms < 3 * 1000)
-                {
-                    timeAdjustment = (uint)(lpTimeIncrement * 1.5);
-                }
-                else
-                {
-                    var maxTimeAdjustment = (ulong)(lpTimeIncrement * (ms / 1000 * 0.95));
-                    if (maxTimeAdjustment > uint.MaxValue)
-                    {
-                        timeAdjustment = uint.MaxValue;
-                    }
-                    else
-                    {
-                        timeAdjustment = (uint)maxTimeAdjustment;
-                    }
-                }
+            return ProgressiveResult.Unavailable;
+        }
 
-                if (SetSystemTimeAdjustment(timeAdjustment, false))
+        return AdjustClock(target, token,
+            speedUp => SetSystemTimeAdjustment((uint)Math.Min(uint.MaxValue, GetProgressiveIncrement(increment, speedUp)), false),
+            () => SetSystemTimeAdjustment(original, disabled));
+    }
+
+    private static ulong GetProgressiveIncrement(ulong increment, bool speedUp)
+    {
+        var change = increment / 2;
+        return speedUp ? increment + Math.Min(change, ulong.MaxValue - increment) : increment - change;
+    }
+
+    private static ProgressiveResult AdjustClock(DateTime target, CancellationToken token, Func<bool, bool> setRate, Func<bool> restore)
+    {
+        var clock = Stopwatch.StartNew();
+        bool restored;
+        ProgressiveResult result;
+        token.ThrowIfCancellationRequested();
+
+        var offset = target - DateTime.UtcNow;
+        if (offset == TimeSpan.Zero)
+        {
+            return ProgressiveResult.Completed;
+        }
+
+        bool speedUp = offset > TimeSpan.Zero;
+        if (!setRate(speedUp))
+        {
+            return ProgressiveResult.Unavailable;
+        }
+
+        try
+        {
+            while (true)
+            {
+                var elapsed = clock.Elapsed;
+                var remaining = (target - DateTime.UtcNow + elapsed).TotalMilliseconds;
+                var distance = speedUp ? remaining : -remaining;
+                if (distance <= 0 || token.IsCancellationRequested)
                 {
-                    Thread.Sleep(ProgressiveDelay);
-                    if (SetSystemTimeAdjustment(0, true))
-                    {
-                        t = t.AddMilliseconds(ProgressiveDelay);
-                    }
-                }
-                else
-                {
-                    supported = false;
+                    result = ProgressiveResult.Completed;
                     break;
                 }
+
+                int budget = ProgressiveTimeout - (int)elapsed.TotalMilliseconds;
+                if (budget <= 0)
+                {
+                    result = ProgressiveResult.TimedOut;
+                    break;
+                }
+
+                token.WaitHandle.WaitOne((int)Math.Min(Math.Min(ProgressiveDelay, budget), Math.Ceiling(distance * 2)));
             }
         }
-        else
+        finally
         {
-            supported = false;
+            restored = restore();
         }
 
-        return supported;
+        return restored ? result : ProgressiveResult.RestoreFailed;
     }
 
     [DllImport("kernel32.dll")]
@@ -363,45 +465,64 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
     private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
 #pragma warning restore SA1313 // Parameter names should begin with lower-case letter
 
-    private void ShowWindow(object? args)
+    private void ShowWindow()
     {
-        if (args == null && this.ServiceHandle == IntPtr.Zero)
-        {
-            var t = Thread.CurrentThread;
-            t.SetApartmentState(ApartmentState.Unknown);
-            t.SetApartmentState(ApartmentState.STA);
-            new Application().Run(new WINtpMainWindow(this, Wintp));
-        }
+        var t = Thread.CurrentThread;
+        t.SetApartmentState(ApartmentState.Unknown);
+        t.SetApartmentState(ApartmentState.STA);
+        new Application().Run(new WINtpMainWindow(this, Wintp));
     }
 
-    private DateTime GetNtpTime(string ntpServerUrl)
+    private DateTime GetNtpTime(string ntpServerUrl, int timeout, CancellationToken token)
     {
+        var address = Dns.GetHostAddresses(ntpServerUrl).FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork);
+        token.ThrowIfCancellationRequested();
+        if (address == null)
+        {
+            throw new SocketException((int)SocketError.HostNotFound);
+        }
+
         var data = new byte[48];
         data[0] = 0x1B;
         using Socket udp = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
         {
-            SendTimeout = netTimeout,
-            ReceiveTimeout = netTimeout,
+            SendTimeout = timeout,
+            ReceiveTimeout = timeout,
         };
-        ulong ticks = (ulong)DateTime.UtcNow.Subtract(TimeOf1900).Ticks;
-        ulong seconds = ticks / TimeSpan.TicksPerSecond;
-        ulong fraction = ((ticks % TimeSpan.TicksPerSecond) << 32) / TimeSpan.TicksPerSecond;
-        BitConverter.GetBytes(IPAddress.HostToNetworkOrder((long)(seconds << 32 | fraction))).CopyTo(data, 24);
-        udp.SendTo(data, new IPEndPoint(Dns.GetHostAddresses(ntpServerUrl).FirstOrDefault(), 123));
-        udp.Receive(data);
-        if (data[1] < 16)
-        {
-            ulong t3 = (ulong)IPAddress.NetworkToHostOrder(BitConverter.ToInt64(data, 40));
-            seconds = t3 >> 32;
-            fraction = (uint)t3;
-            ulong milliseconds = (seconds * 1000UL) + ((fraction * 1000UL) >> 32);
-            return TimeOf1900.AddMilliseconds(milliseconds).ToUniversalTime();
-        }
-
-        throw new SocketException();
+        using var registration = token.Register(udp.Dispose);
+        var now = DateTime.UtcNow;
+        long ticks = (now - TimeOf1900).Ticks;
+        var seconds = (uint)(ticks / TimeSpan.TicksPerSecond);
+        var fraction = ((ulong)(ticks % TimeSpan.TicksPerSecond) << 32) / TimeSpan.TicksPerSecond;
+        ulong requestTimestamp = ((ulong)seconds << 32) | fraction;
+        BitConverter.GetBytes(IPAddress.HostToNetworkOrder((long)requestTimestamp)).CopyTo(data, 40);
+        udp.Connect(new IPEndPoint(address, 123));
+        udp.Send(data);
+        return ParseNtpResponse(data, udp.Receive(data), requestTimestamp, now);
     }
 
-    private DateTime GetHttpTime(string url)
+    private static DateTime ParseNtpResponse(byte[] data, int length, ulong requestTimestamp, DateTime reference)
+    {
+        if (length < 48 || (data[0] & 7) != 4 || (data[0] >> 6) == 3 || ((data[0] >> 3) & 7) is not (3 or 4) ||
+            data[1] is 0 or >= 16 || (ulong)IPAddress.NetworkToHostOrder(BitConverter.ToInt64(data, 24)) != requestTimestamp)
+        {
+            throw new FormatException("Invalid or unrelated NTP response.");
+        }
+
+        ulong timestamp = (ulong)IPAddress.NetworkToHostOrder(BitConverter.ToInt64(data, 40));
+        if (timestamp == 0)
+        {
+            throw new FormatException("NTP response has no transmit timestamp.");
+        }
+
+        // 选择最接近本机日期的 NTP 纪元，避免 2036 年秒字段回绕。
+        long referenceSeconds = (reference - TimeOf1900).Ticks / TimeSpan.TicksPerSecond;
+        long seconds = referenceSeconds + unchecked((int)((uint)(timestamp >> 32) - (uint)referenceSeconds));
+        long fractionalTicks = (long)(((ulong)(uint)timestamp * TimeSpan.TicksPerSecond) >> 32);
+        return TimeOf1900.AddTicks((seconds * TimeSpan.TicksPerSecond) + fractionalTicks);
+    }
+
+    private DateTime GetHttpTime(string url, int timeout, CancellationToken token)
     {
         if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
@@ -411,11 +532,30 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         var req = (HttpWebRequest)WebRequest.Create(url);
         req.Method = "HEAD";
         req.UserAgent = serviceConfig.UserAgent;
-        req.Timeout = netTimeout;
-        req.ReadWriteTimeout = netTimeout;
-        req.ContinueTimeout = netTimeout;
-        using var httpResposne = (HttpWebResponse)req.GetResponse();
-        return Convert.ToDateTime(httpResposne.Headers["Date"]).ToUniversalTime();
+        req.Timeout = timeout;
+        req.ReadWriteTimeout = timeout;
+        req.ContinueTimeout = timeout;
+        using var registration = token.Register(req.Abort);
+        using var response = (HttpWebResponse)req.GetResponse();
+        return ParseHttpDate(response.Headers["Date"]);
+    }
+
+    private static DateTime ParseHttpDate(string? header)
+    {
+        if (!DateTimeOffset.TryParseExact(header, "r", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time))
+        {
+            throw new FormatException("HTTP response has a missing or invalid Date header.");
+        }
+
+        return time.UtcDateTime;
+    }
+
+    private static void ValidateTimeDeviation(DateTime time, DateTime reference)
+    {
+        if ((time - reference).Duration() > MaximumTimeDeviation)
+        {
+            throw new FormatException("Network time differs from the local UTC clock by more than 24 hours.");
+        }
     }
 
     private void LogPrintln(string errorMsg, object errorCode)
@@ -448,266 +588,289 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         }
     }
 
-    private void LoadProfileOrGetNetworkTime(object? args)
+    private Task<DateTime?>? StartNetworkAttempt(string host, bool isNtp, int timeout, CancellationToken roundToken)
     {
-        if (args is object[] objArgs && objArgs.Length == 1)
+        lock (this.activeRequests)
         {
-            ThreadPool.UnsafeQueueUserWorkItem(this.LoadProfileOrGetNetworkTime, objArgs[0]);
-        }
-        else if (args is TimeSynchronizationOptions config)
-        {
-            var useForcedTime = false;
-            var evt = config.ResetEvent;
-            var serverUrl = config.HostName;
-            if (evt != null && serverUrl != null)
+            // DNS 可能无法立即取消；请求真正退出前不为同一服务器再启动一个。
+            if (!this.activeRequests.Add((host, isNtp)))
             {
-                DateTime? time = null;
-                var isNtp = config.RequestType == NtpRequestType;
-                if (isNtp && serviceConfig.Agreement == 1)
-                {
-                    return;
-                }
-
-                if (!isNtp && serviceConfig.Agreement == 0)
-                {
-                    return;
-                }
-
-                while (complete == 0)
-                {
-                    try
-                    {
-                        time = isNtp ? this.GetNtpTime(serverUrl) : this.GetHttpTime(serverUrl);
-                        break;
-                    }
-                    catch
-                    {
-                        LogPrintln($"Unable to connect to the server({serverUrl}). Failed to sync network time.", WINtpError.NetworkConnection);
-                        Thread.Sleep(1000);
-                    }
-                }
-
-                if (Interlocked.CompareExchange(ref complete, 1, 0) != 0)
-                {
-                    Verbose($"Ignored: {serverUrl}");
-                    return;
-                }
-
-                if (time is DateTime t)
-                {
-                    var offset = serviceConfig.Offset;
-                    if (offset != 0)
-                    {
-                        t = t.AddMilliseconds(offset * 1000);
-                    }
-
-                    DateTime localTime = t.ToLocalTime(); // 注意，这个 localTime 表示由网络时间转换的本地时间，本地电脑时间使用 DateTime.Now 获取
-                    var localPCTime = DateTime.Now;
-                    var d = Math.Abs((localTime - localPCTime).TotalMilliseconds);
-                    var deviationOffset = serviceConfig.DeviationOffset * 1000;
-                    if (d < deviationOffset)
-                    {
-                        Verbose($"Current Deviation: {d}, Max Deviation: {deviationOffset}, Skip Time Sync");
-                        return;
-                    }
-
-                    if (localTime >= localPCTime)
-                    {
-                        switch (serviceConfig.SyncMode)
-                        {
-                            case 1:
-                                useForcedTime = true;
-                                break;
-                            case 2:
-                                var unstableIsSupported = false;
-                                try
-                                {
-                                    unstableIsSupported = SetSystemTimeUnstable(localTime);
-                                }
-                                catch
-                                {
-                                    Verbose("E: SetSystemTimeUnstable Not Supported!");
-                                }
-
-                                if (!unstableIsSupported)
-                                {
-                                    useForcedTime = true;
-                                    if (serviceConfig.HighPrecisionSupported != false)
-                                    {
-                                        serviceConfig.HighPrecisionSupported = false;
-                                        SaveConfig();
-                                    }
-                                }
-                                else
-                                {
-                                    if (serviceConfig.HighPrecisionSupported != true)
-                                    {
-                                        serviceConfig.HighPrecisionSupported = true;
-                                        SaveConfig();
-                                    }
-
-                                    if (serviceConfig.Verbose)
-                                    {
-                                        var l = DateTime.Now;
-                                        Console.WriteLine($"[Unstable] Sync: {serverUrl}, Time: {localTime} {localTime.Millisecond}\r\n\t   End Time: {l} {l.Millisecond}");
-                                    }
-                                }
-
-                                Verbose($"HighPrecisionSupported: {serviceConfig.HighPrecisionSupported}");
-                                break;
-                            case 3:
-                                if (!SetSystemTimeLegacy(localTime))
-                                {
-                                    useForcedTime = true;
-                                }
-                                else if (serviceConfig.Verbose)
-                                {
-                                    var l = DateTime.Now;
-                                    Console.WriteLine($"[Legacy] Sync: {serverUrl}, Time: {localTime} {localTime.Millisecond}\r\n\t   End Time: {l} {l.Millisecond}");
-                                }
-
-                                break;
-                            default:
-                                Verbose("Stop TimeSync");
-                                break;
-                        }
-                    }
-                    else
-                    {
-                        useForcedTime = true;
-                    }
-
-                    if (useForcedTime)
-                    {
-                        st.Year = (ushort)t.Year;
-                        st.Month = (ushort)t.Month;
-                        st.Day = (ushort)t.Day;
-                        st.Hour = (ushort)t.Hour;
-                        st.Minute = (ushort)t.Minute;
-                        st.Second = (ushort)t.Second;
-                        st.Millisecond = (ushort)t.Millisecond;
-                        _ = RequestPermission();
-                        SetSystemTime(ref st);
-                        if (serviceConfig.Verbose)
-                        {
-                            var deviationMs = localPCTime - localTime;
-                            var l = DateTime.Now;
-                            Console.WriteLine($"[Force Set] Sync: {serverUrl}, Time: {l} {l.Millisecond}");
-                        }
-                    }
-
-                    LogPrintln($"INFO: [{DateTime.Now}] TimeSync Success", 0);
-                    evt.Set();
-                }
+                return null;
             }
         }
-        else
+
+        var attempt = CancellationTokenSource.CreateLinkedTokenSource(roundToken);
+        attempt.CancelAfter(timeout);
+        return Task.Run<DateTime?>(() =>
         {
-            var hosts = serviceConfig.Hosts;
-            if (serviceConfig.Verbose)
+            using (attempt)
             {
-                StringBuilder info = new();
-                info.AppendLine($"Verbose: {serviceConfig.Verbose}");
-                info.AppendLine($"SyncMode: {serviceConfig.SyncMode}");
-                info.AppendLine($"HighPrecisionSupported: {serviceConfig.HighPrecisionSupported}");
-                info.AppendLine($"UseSsl: {serviceConfig.UseSsl}");
-                info.AppendLine($"Timeout: {serviceConfig.Timeout}");
-                info.AppendLine($"NetworkTimeout: {serviceConfig.NetworkTimeout}");
-                info.AppendLine($"Delay: {serviceConfig.Delay}");
-                info.AppendLine($"Agreement: {serviceConfig.Agreement}");
-                info.AppendLine($"DisableWin32Time: {serviceConfig.DisableWin32Time}");
-                info.AppendLine($"UserAgent: {serviceConfig.UserAgent}");
-                if (hosts != null)
+                var token = attempt.Token;
+                try
                 {
-                    foreach (var item in hosts)
+                    token.ThrowIfCancellationRequested();
+                    var time = isNtp ? this.GetNtpTime(host, timeout, token) : this.GetHttpTime(host, timeout, token);
+                    ValidateTimeDeviation(time.AddMilliseconds(serviceConfig.Offset * 1000), DateTime.UtcNow);
+                    return token.IsCancellationRequested ? null : time;
+                }
+                catch (Exception e)
+                {
+                    if (!token.IsCancellationRequested)
                     {
-                        info.AppendLine($"Server: {item.Key}, Type: {item.Value.Type} Priority: {item.Value.Priority}");
+                        LogPrintln($"Unable to read time from {host}: {e.Message}", WINtpError.NetworkConnection);
                     }
-                }
 
-                Console.WriteLine(info.ToString());
-                LogPrintln(info.ToString(), 0);
-            }
-
-            var keyName = "SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters";
-            var type = serviceConfig.DisableWin32Time ? "NoSync" : "NTP";
-            try
-            {
-                using var subKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(keyName, true);
-                var oldType = $"{subKey.GetValue("Type", string.Empty)}";
-                Verbose($"I: Windows Time Service OldType: {oldType}, NewType: {type}");
-                if (!type.Equals(oldType, StringComparison.OrdinalIgnoreCase))
-                {
-                    subKey.SetValue("Type", type);
-                    Verbose($"I: Windows Time Service Set Type: {type}");
+                    return null;
                 }
-                else
+                finally
                 {
-                    Verbose($"I: Windows Time Service Current Type: {type}");
-                }
-            }
-            catch
-            {
-                Verbose($"E: Registry read/write failed!({keyName} - {type})");
-            }
-
-            List<TimeSynchronizationOptions> configs = [];
-            if (hosts?.Count > 0)
-            {
-                foreach (var it in hosts)
-                {
-                    if (it.Value.Enabled)
+                    lock (this.activeRequests)
                     {
-                        configs.Add(new() { HostName = it.Key, RequestType = it.Value.Type, Priority = it.Value.Priority });
-                    }
-                    else
-                    {
-                        Verbose($"Disabled: {it.Key}");
+                        this.activeRequests.Remove((host, isNtp));
                     }
                 }
             }
+        });
+    }
 
-            if (configs.Count > 0)
+    private async Task<DateTime?> ReadServerTimeAsync(string host, bool isNtp, Stopwatch clock, int roundTimeout, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
             {
-                complete = 0;
-                ManualResetEventSlim evt = new();
-                configs.Sort((x, y) => x.Priority.CompareTo(y.Priority));
-                foreach (var it in configs)
+                var remaining = roundTimeout - clock.ElapsedMilliseconds;
+                if (remaining <= 0)
                 {
-                    it.ResetEvent = evt;
-                    this.LoadProfileOrGetNetworkTime(new object[] { it });
+                    break;
                 }
 
-                ShowWindow(args);
-                int timeout = (int)serviceConfig.Timeout;
-                if (!evt.Wait(timeout < 1 ? 30000 : timeout) && this.ServiceHandle == IntPtr.Zero)
+                int timeout = (int)Math.Min(netTimeout, remaining);
+                long deadline = clock.ElapsedMilliseconds + timeout;
+                var attempt = this.StartNetworkAttempt(host, isNtp, timeout, token);
+                if (attempt != null && await Task.WhenAny(attempt, Task.Delay(timeout, token)).ConfigureAwait(false) == attempt &&
+                    await attempt.ConfigureAwait(false) is DateTime time && !token.IsCancellationRequested && clock.ElapsedMilliseconds < deadline)
                 {
-                    LogPrintln("Timeout occurred while fetching network time. Please check the logs for details.", WINtpError.Timeout);
-                    Environment.FailFast(string.Empty);
-                }
-                else
-                {
-                    LogPrintln($"INFO: WINtp Service Running, Time: {DateTime.Now}", 0);
+                    return time;
                 }
 
-                if (args != null && this.timer == null)
+                await Task.Delay(1000, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+
+        return null;
+    }
+
+    private bool ApplyNetworkTime(DateTime time, CancellationToken token)
+    {
+        lock (this.timeUpdateLock)
+        {
+            token.ThrowIfCancellationRequested();
+            var t = time.AddMilliseconds(serviceConfig.Offset * 1000);
+            var localPCTime = DateTime.UtcNow;
+            var deviation = Math.Abs((t - localPCTime).TotalMilliseconds);
+            if (deviation < serviceConfig.DeviationOffset * 1000)
+            {
+                LogPrintln($"INFO: TimeSync skipped; deviation {deviation:F0} ms is within tolerance.", 0);
+                return true;
+            }
+
+            var syncMode = serviceConfig.SyncMode;
+            var progressive = ProgressiveResult.Unavailable;
+            if (syncMode == 2)
+            {
+                try
                 {
-                    int delay = (int)serviceConfig.Delay * 1000;
-                    if (delay < 1)
+                    progressive = SetSystemTimeUnstable(t, token);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    Verbose("E: SetSystemTimeUnstable Not Supported!");
+                }
+
+                if (progressive is ProgressiveResult.Completed or ProgressiveResult.Unavailable)
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool supported = progressive == ProgressiveResult.Completed;
+                    if (serviceConfig.HighPrecisionSupported != supported)
                     {
-                        Thread.Sleep(3000);
-                        this.Stop();
-                    }
-                    else
-                    {
-                        this.timer = new(_ => this.OnStart(null), null, delay, delay);
+                        serviceConfig.HighPrecisionSupported = supported;
+                        SaveConfig();
                     }
                 }
+            }
+
+            if (syncMode == 3 || (syncMode == 2 && progressive == ProgressiveResult.Unavailable))
+            {
+                progressive = SetSystemTimeLegacy(t, token);
+            }
+
+            if (progressive is ProgressiveResult.TimedOut or ProgressiveResult.RestoreFailed)
+            {
+                LogPrintln(progressive == ProgressiveResult.TimedOut
+                    ? "Progressive time synchronization timed out; previous clock adjustment restored."
+                    : "Failed to restore the previous clock adjustment.", WINtpError.TimeUpdate);
+                return false;
+            }
+
+            token.ThrowIfCancellationRequested();
+            var adjusted = progressive == ProgressiveResult.Completed;
+            if (!adjusted && syncMode == 1 && RequestPermission())
+            {
+                SystemTime st = new()
+                {
+                    Year = (ushort)t.Year,
+                    Month = (ushort)t.Month,
+                    Day = (ushort)t.Day,
+                    Hour = (ushort)t.Hour,
+                    Minute = (ushort)t.Minute,
+                    Second = (ushort)t.Second,
+                    Millisecond = (ushort)t.Millisecond,
+                };
+                adjusted = SetSystemTime(ref st);
+            }
+
+            if (adjusted)
+            {
+                LogPrintln($"INFO: [{DateTime.Now}] TimeSync Success", 0);
             }
             else
             {
-                ShowWindow(args);
+                LogPrintln(syncMode is 2 or 3 ? "Progressive time adjustment is unavailable; system time was not stepped." : "Failed to set system time.", WINtpError.TimeUpdate);
             }
+
+            return adjusted;
+        }
+    }
+
+    private async Task<bool> SynchronizeAsync(CancellationToken token)
+    {
+        try
+        {
+            lock (this.timeUpdateLock)
+            {
+                token.ThrowIfCancellationRequested();
+                this.ApplyTimeServiceConfig();
+            }
+
+            if (serviceConfig.SyncMode is < 1 or > 3)
+            {
+                LogPrintln("INFO: TimeSync skipped; synchronization is disabled.", 0);
+                return true;
+            }
+
+            var hosts = serviceConfig.Hosts;
+            var eligibleHosts = hosts?.Where(host => host.Value.Enabled && (host.Value.Type switch
+            {
+                NtpRequestType => serviceConfig.Agreement != 1,
+                HttpRequestType => serviceConfig.Agreement != 0,
+                _ => false,
+            })).OrderBy(host => host.Value.Priority).ToArray();
+            if (eligibleHosts == null || eligibleHosts.Length == 0)
+            {
+                LogPrintln("INFO: TimeSync skipped; no enabled servers match the selected protocol.", 0);
+                return true;
+            }
+
+            using var requests = CancellationTokenSource.CreateLinkedTokenSource(token);
+            int timeout = serviceConfig.Timeout < 1 ? 30000 : (int)Math.Min(int.MaxValue, serviceConfig.Timeout);
+            var clock = Stopwatch.StartNew();
+            requests.CancelAfter(timeout);
+            var requestToken = requests.Token;
+            var deadline = Task.Delay(System.Threading.Timeout.Infinite, requestToken);
+            var tasks = eligibleHosts.Select(host => this.ReadServerTimeAsync(host.Key, host.Value.Type == NtpRequestType, clock, timeout, requestToken)).ToArray();
+            var pending = tasks.Cast<Task>().ToList();
+            pending.Add(deadline);
+            try
+            {
+                while (pending.Count > 1 && !requestToken.IsCancellationRequested)
+                {
+                    var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                    if (finished is not Task<DateTime?> result)
+                    {
+                        break;
+                    }
+
+                    pending.Remove(finished);
+                    if (await result.ConfigureAwait(false) is DateTime time && !requestToken.IsCancellationRequested && clock.ElapsedMilliseconds < timeout)
+                    {
+                        requests.Cancel();
+                        return this.ApplyNetworkTime(time, token);
+                    }
+                }
+
+                token.ThrowIfCancellationRequested();
+                LogPrintln("Timeout occurred while fetching network time. Please check the logs for details.", WINtpError.Timeout);
+                return false;
+            }
+            finally
+            {
+                requests.Cancel();
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception e)
+        {
+            LogPrintln($"Time synchronization failed: {e.Message}", WINtpError.TimeUpdate);
+            return false;
+        }
+    }
+
+    private void ApplyTimeServiceConfig()
+    {
+        var hosts = serviceConfig.Hosts;
+        if (serviceConfig.Verbose)
+        {
+            StringBuilder info = new();
+            info.AppendLine($"Verbose: {serviceConfig.Verbose}");
+            info.AppendLine($"SyncMode: {serviceConfig.SyncMode}");
+            info.AppendLine($"HighPrecisionSupported: {serviceConfig.HighPrecisionSupported}");
+            info.AppendLine($"UseSsl: {serviceConfig.UseSsl}");
+            info.AppendLine($"Timeout: {serviceConfig.Timeout}");
+            info.AppendLine($"NetworkTimeout: {serviceConfig.NetworkTimeout}");
+            info.AppendLine($"Delay: {serviceConfig.Delay}");
+            info.AppendLine($"Agreement: {serviceConfig.Agreement}");
+            info.AppendLine($"DisableWin32Time: {serviceConfig.DisableWin32Time}");
+            info.AppendLine($"UserAgent: {serviceConfig.UserAgent}");
+            if (hosts != null)
+            {
+                foreach (var item in hosts)
+                {
+                    info.AppendLine($"Server: {item.Key}, Type: {item.Value.Type} Priority: {item.Value.Priority}");
+                }
+            }
+
+            Console.WriteLine(info.ToString());
+            LogPrintln(info.ToString(), 0);
+        }
+
+        var keyName = "SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters";
+        var type = serviceConfig.DisableWin32Time ? "NoSync" : "NTP";
+        try
+        {
+            using var subKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(keyName, true);
+            var oldType = $"{subKey.GetValue("Type", string.Empty)}";
+            Verbose($"I: Windows Time Service OldType: {oldType}, NewType: {type}");
+            if (!type.Equals(oldType, StringComparison.OrdinalIgnoreCase))
+            {
+                subKey.SetValue("Type", type);
+                Verbose($"I: Windows Time Service Set Type: {type}");
+            }
+            else
+            {
+                Verbose($"I: Windows Time Service Current Type: {type}");
+            }
+        }
+        catch
+        {
+            Verbose($"E: Registry read/write failed!({keyName} - {type})");
         }
     }
 
@@ -744,17 +907,6 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         public ushort Minute;
         public ushort Second;
         public ushort Millisecond;
-    }
-
-    public class TimeSynchronizationOptions
-    {
-        public string? HostName { get; set; }
-
-        public int RequestType { get; set; }
-
-        public int Priority { get; set; }
-
-        public ManualResetEventSlim? ResetEvent { get; set; }
     }
 
     [DataContract]

@@ -44,13 +44,13 @@ Controls how the software synchronizes the local system time with the obtained n
   Once accurate network time is retrieved, the system clock is forcibly updated to match it (step / time jump method).  
   *Note:* Sudden time jumps may cause abnormal behavior in time-sensitive applications (databases, logging systems, calendar software, etc.).
 
-- **Gradual acceleration priority (high precision)**  
-  *Applicable only to Windows 11.*  
-  Gradually speeds up or slows down the system clock rate (slew / smooth adjustment) so that local time converges smoothly to network time.  
-  This method effectively avoids abrupt time jumps and is ideal for scenarios that require strict clock monotonicity and continuity.
+- **Gradual adjustment (high precision)**
+  Prefers the high-resolution Windows clock rate adjustment API, available on Windows 10 and later. Falls back to the compatible mode if the API is unavailable.
 
-- **Gradual acceleration priority**  
-  Behaves the same as the high-precision mode, but uses the older implementation/algorithm for compatibility with users of previous versions or certain legacy system environments.
+- **Gradual adjustment (compatible)**
+  Uses the legacy Windows clock rate adjustment API directly.
+
+Both modes speed up a slow clock and slow down a fast clock. Each gradual adjustment lasts at most 30 seconds before restoring the previous rate settings. Neither mode steps the clock when the API is unavailable or the adjustment times out. Use **Immediately set time** when a step is required.
 
 ### Time Offset
 

@@ -2,6 +2,7 @@
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -22,6 +23,8 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
     private const int ProgressiveTimeout = 30000;
     public const int NtpRequestType = 0;
     public const int HttpRequestType = 1;
+    private const string EventLogName = "Application";
+    private const string EventSourceName = "WINtp";
 #pragma warning disable SA1310 // Field names should not contain underscore
     private const string SE_SYSTEMTIME_NAME = "SeSystemtimePrivilege";
     private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
@@ -35,6 +38,8 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
     private static readonly Assembly Wintp = typeof(WINtp).Assembly;
     private static readonly string ConfigPath = $"{Wintp.Location}.json";
     private static bool permissionIsGranted = false;
+    private static bool eventSourceInitialized;
+    private static readonly object EventLogSync = new();
     private readonly object serviceLock = new();
     private readonly object timeUpdateLock = new();
     private readonly HashSet<(string Host, bool IsNtp)> activeRequests = [];
@@ -183,7 +188,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         {
             CancellationTokenSource cancellation = new();
             this.serviceCancellation = cancellation;
-            LogPrintln("INFO: WINtp Service Started", 0);
+            LogPrintln("服务状态", "WINtp 服务已启动。");
             _ = Task.Run(() => this.RunServiceAsync(cancellation));
         }
     }
@@ -198,7 +203,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
 
         lock (this.timeUpdateLock)
         {
-            LogPrintln("INFO: WINtp Service Stopped", 0);
+            LogPrintln("服务状态", "WINtp 服务已停止。");
         }
 
         base.OnStop();
@@ -213,7 +218,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
             token.ThrowIfCancellationRequested();
             if (serviceConfig.Delay <= 0)
             {
-                await this.SynchronizeAsync(token).ConfigureAwait(false);
+                await this.SynchronizeAsync(token, startup: true).ConfigureAwait(false);
                 await Task.Delay(3000, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 this.Stop();
@@ -223,7 +228,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
             var interval = (long)decimal.Ceiling(Math.Min(int.MaxValue, serviceConfig.Delay) * 1000);
             var clock = Stopwatch.StartNew();
             var nextTick = interval;
-            round = Task.Run(() => this.SynchronizeAsync(token));
+            round = Task.Run(() => this.SynchronizeAsync(token, startup: true));
             while (true)
             {
                 long remaining;
@@ -240,7 +245,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
                 }
                 else
                 {
-                    LogPrintln("INFO: TimeSync tick skipped; the previous round is still running.", 0);
+                    LogPrintln("调度跳过", "上一轮校时仍在执行，跳过本次周期触发。");
                 }
 
                 // 保持启动时的时间基准；已经错过的触发点不补跑。
@@ -252,7 +257,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         }
         catch (Exception e)
         {
-            LogPrintln($"Service synchronization stopped unexpectedly: {e.Message}", WINtpError.TimeUpdate);
+            LogPrintln("服务异常", $"服务同步循环异常退出：{e.Message}", WINtpError.TimeUpdate, EventLogEntryType.Error);
             this.ExitCode = 1;
             this.Stop();
         }
@@ -558,25 +563,56 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         }
     }
 
-    private void LogPrintln(string errorMsg, object errorCode)
+    private static void EnsureEventSourceRegistered()
     {
-        if (serviceConfig.Verbose)
+        if (eventSourceInitialized)
         {
+            return;
+        }
+
+        lock (EventLogSync)
+        {
+            if (eventSourceInitialized)
+            {
+                return;
+            }
+
             try
             {
-                var len = errorMsg.Length;
-                if (len > 50)
+                using var appLogKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\EventLog\{EventLogName}\{EventSourceName}", false);
+                if (appLogKey == null)
                 {
-                    len = 50;
+                    EventLog.CreateEventSource(EventSourceName, EventLogName);
                 }
-
-                using EventLog log = new("Application", ".", errorMsg.Substring(0, len - 1));
-                log.WriteEntry($"程序路径: {Wintp.Location}\r\n代码: {errorCode}\r\n完整信息: {errorMsg}, 可在 https://wintp.sourceforge.io/ 获取帮助。", EventLogEntryType.Error);
             }
-            catch (Exception e)
+            catch
             {
-                Console.WriteLine("E: EventLog Write Failed!" + e.Message);
+                // 非管理员启动主界面等场景没有注册表写权限，交由写入时处理。
             }
+
+            eventSourceInitialized = true;
+        }
+    }
+
+    private void LogPrintln(string category, string message, object? errorCode = null, EventLogEntryType entryType = EventLogEntryType.Information)
+    {
+        if (!serviceConfig.Verbose && entryType == EventLogEntryType.Information)
+        {
+            return;
+        }
+
+        object code = errorCode ?? 0;
+        string content = $"[{category}] {message}\r\n程序路径: {Wintp.Location}\r\n状态代码: {code}";
+        int eventId = code is WINtpError err ? Math.Abs((int)err) : 0;
+        try
+        {
+            EnsureEventSourceRegistered();
+            using EventLog log = new(EventLogName, ".", EventSourceName);
+            log.WriteEntry(content, entryType, eventId);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("E: EventLog Write Failed! " + e.Message);
         }
     }
 
@@ -617,7 +653,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
                 {
                     if (!token.IsCancellationRequested)
                     {
-                        LogPrintln($"Unable to read time from {host}: {e.Message}", WINtpError.NetworkConnection);
+                        LogPrintln("服务器取时", $"从 {host} 获取时间未成功：{e.Message}", WINtpError.NetworkConnection);
                     }
 
                     return null;
@@ -664,21 +700,23 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         return null;
     }
 
-    private bool ApplyNetworkTime(DateTime time, CancellationToken token)
+    private bool ApplyNetworkTime(DateTime time, CancellationToken token, bool startup = false)
     {
         lock (this.timeUpdateLock)
         {
             token.ThrowIfCancellationRequested();
             var t = time.AddMilliseconds(serviceConfig.Offset * 1000);
             var localPCTime = DateTime.UtcNow;
-            var deviation = Math.Abs((t - localPCTime).TotalMilliseconds);
-            if (deviation < serviceConfig.DeviationOffset * 1000)
+            var clock = Stopwatch.StartNew();
+            var initialOffset = (localPCTime - t).TotalMilliseconds;
+            var deviation = Math.Abs(initialOffset);
+            if (!startup && deviation <= serviceConfig.DeviationOffset * 1000)
             {
-                LogPrintln($"INFO: TimeSync skipped; deviation {deviation:F0} ms is within tolerance.", 0);
+                LogPrintln("周期校时", $"跳过校时（已在误差范围内）：初始{DescribeOffset(initialOffset)}，本轮追回 0 ms，剩余{DescribeOffset(initialOffset)}，预计还需 0 轮。");
                 return true;
             }
 
-            var syncMode = serviceConfig.SyncMode;
+            var syncMode = startup ? 1 : serviceConfig.SyncMode;
             var progressive = ProgressiveResult.Unavailable;
             if (syncMode == 2)
             {
@@ -708,45 +746,101 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
                 progressive = SetSystemTimeLegacy(t, token);
             }
 
-            if (progressive is ProgressiveResult.TimedOut or ProgressiveResult.RestoreFailed)
+            if (progressive == ProgressiveResult.TimedOut)
             {
-                LogPrintln(progressive == ProgressiveResult.TimedOut
-                    ? "Progressive time synchronization timed out; previous clock adjustment restored."
-                    : "Failed to restore the previous clock adjustment.", WINtpError.TimeUpdate);
+                this.LogCorrection(initialOffset, (DateTime.UtcNow - t - clock.Elapsed).TotalMilliseconds, false, startup, "渐进校时达到单轮 30 秒上限，已恢复原时钟速率");
+                return false;
+            }
+
+            if (progressive == ProgressiveResult.RestoreFailed)
+            {
+                this.LogCorrection(initialOffset, (DateTime.UtcNow - t - clock.Elapsed).TotalMilliseconds, false, startup, "恢复原时钟速率失败", EventLogEntryType.Error);
                 return false;
             }
 
             token.ThrowIfCancellationRequested();
             var adjusted = progressive == ProgressiveResult.Completed;
+            var stepTarget = t + clock.Elapsed;
             if (!adjusted && syncMode == 1 && RequestPermission())
             {
                 SystemTime st = new()
                 {
-                    Year = (ushort)t.Year,
-                    Month = (ushort)t.Month,
-                    Day = (ushort)t.Day,
-                    Hour = (ushort)t.Hour,
-                    Minute = (ushort)t.Minute,
-                    Second = (ushort)t.Second,
-                    Millisecond = (ushort)t.Millisecond,
+                    Year = (ushort)stepTarget.Year,
+                    Month = (ushort)stepTarget.Month,
+                    Day = (ushort)stepTarget.Day,
+                    Hour = (ushort)stepTarget.Hour,
+                    Minute = (ushort)stepTarget.Minute,
+                    Second = (ushort)stepTarget.Second,
+                    Millisecond = (ushort)stepTarget.Millisecond,
                 };
                 adjusted = SetSystemTime(ref st);
             }
 
-            if (adjusted)
-            {
-                LogPrintln($"INFO: [{DateTime.Now}] TimeSync Success", 0);
-            }
-            else
-            {
-                LogPrintln(syncMode is 2 or 3 ? "Progressive time adjustment is unavailable; system time was not stepped." : "Failed to set system time.", WINtpError.TimeUpdate);
-            }
-
+            string? reason = adjusted
+                ? null
+                : syncMode is 2 or 3
+                    ? "渐进校时接口不可用，未强制跳变系统时间"
+                    : "写入系统时间失败";
+            this.LogCorrection(initialOffset, (DateTime.UtcNow - t - clock.Elapsed).TotalMilliseconds, adjusted, startup, reason, adjusted ? EventLogEntryType.Information : EventLogEntryType.Error);
             return adjusted;
         }
     }
 
-    private async Task<bool> SynchronizeAsync(CancellationToken token)
+    private static string DescribeOffset(double milliseconds)
+    {
+        double absMs = Math.Abs(milliseconds);
+        string direction = milliseconds > 0 ? "本机快" : milliseconds < 0 ? "本机慢" : "偏差";
+        return absMs >= 1000
+            ? $"{direction} {absMs / 1000:F2} 秒 ({absMs:F0} ms)"
+            : $"{direction} {absMs:F0} ms";
+    }
+
+    private void LogCorrection(double initial, double remaining, bool success, bool startup, string? detail = null, EventLogEntryType entryType = EventLogEntryType.Information)
+    {
+        double corrected = Math.Abs(initial) - Math.Abs(remaining);
+        double outstanding = Math.Max(0, Math.Abs(remaining) - (serviceConfig.DeviationOffset * 1000));
+        string rounds = outstanding == 0
+            ? "0"
+            : corrected > 0 && !startup && serviceConfig.SyncMode is 2 or 3
+                ? Math.Ceiling(outstanding / corrected).ToString("F0", CultureInfo.InvariantCulture)
+                : "未知";
+        string correctedText = Math.Abs(corrected) >= 1000
+            ? $"{corrected / 1000:F2} 秒 ({corrected:F0} ms)"
+            : $"{corrected:F0} ms";
+        string category = startup ? "启动直写" : "周期校时";
+        string status = success ? "完成" : "未完成";
+        string reasonSuffix = string.IsNullOrEmpty(detail) ? string.Empty : $"（{detail}）";
+        object? code = entryType == EventLogEntryType.Information ? null : WINtpError.TimeUpdate;
+        LogPrintln(category, $"校时{status}{reasonSuffix}：初始{DescribeOffset(initial)}，本轮追回 {correctedText}，剩余{DescribeOffset(remaining)}，预计还需 {rounds} 轮。", code, entryType);
+    }
+
+    private async Task WaitForNetworkReadyAsync(int maxWaitMilliseconds, CancellationToken token)
+    {
+        if (NetworkInterface.GetIsNetworkAvailable())
+        {
+            return;
+        }
+
+        LogPrintln("启动直写", "网络连接尚未就绪，正在等待联网。");
+        var waitClock = Stopwatch.StartNew();
+        while (!NetworkInterface.GetIsNetworkAvailable() && waitClock.ElapsedMilliseconds < maxWaitMilliseconds)
+        {
+            int slice = (int)Math.Min(1000, maxWaitMilliseconds - waitClock.ElapsedMilliseconds);
+            if (slice <= 0)
+            {
+                break;
+            }
+
+            await Task.Delay(slice, token).ConfigureAwait(false);
+        }
+
+        if (!NetworkInterface.GetIsNetworkAvailable())
+        {
+            LogPrintln("启动直写", "等待网络就绪超时，直接尝试请求 NTP 服务器。");
+        }
+    }
+
+    private async Task<bool> SynchronizeAsync(CancellationToken token, bool startup = false)
     {
         try
         {
@@ -758,25 +852,31 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
 
             if (serviceConfig.SyncMode is < 1 or > 3)
             {
-                LogPrintln("INFO: TimeSync skipped; synchronization is disabled.", 0);
+                LogPrintln("配置跳过", "当前配置为停止同步时间，跳过本轮校时。");
                 return true;
             }
 
             var hosts = serviceConfig.Hosts;
             var eligibleHosts = hosts?.Where(host => host.Value.Enabled && (host.Value.Type switch
             {
-                NtpRequestType => serviceConfig.Agreement != 1,
-                HttpRequestType => serviceConfig.Agreement != 0,
+                NtpRequestType => startup || serviceConfig.Agreement != 1,
+                HttpRequestType => !startup && serviceConfig.Agreement != 0,
                 _ => false,
             })).OrderBy(host => host.Value.Priority).ToArray();
             if (eligibleHosts == null || eligibleHosts.Length == 0)
             {
-                LogPrintln("INFO: TimeSync skipped; no enabled servers match the selected protocol.", 0);
+                LogPrintln("配置跳过", startup ? "未启用任何 NTP 服务器，跳过启动直写。" : "没有匹配所选协议的已启用服务器，跳过本轮校时。");
                 return true;
             }
 
-            using var requests = CancellationTokenSource.CreateLinkedTokenSource(token);
             int timeout = serviceConfig.Timeout < 1 ? 30000 : (int)Math.Min(int.MaxValue, serviceConfig.Timeout);
+            if (startup)
+            {
+                await this.WaitForNetworkReadyAsync(Math.Max(timeout, 60000), token).ConfigureAwait(false);
+                LogPrintln("启动直写", "网络就绪，正在向 NTP 服务器获取时间并准备写入系统时间。");
+            }
+
+            using var requests = CancellationTokenSource.CreateLinkedTokenSource(token);
             var clock = Stopwatch.StartNew();
             requests.CancelAfter(timeout);
             var requestToken = requests.Token;
@@ -798,12 +898,12 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
                     if (await result.ConfigureAwait(false) is DateTime time && !requestToken.IsCancellationRequested && clock.ElapsedMilliseconds < timeout)
                     {
                         requests.Cancel();
-                        return this.ApplyNetworkTime(time, token);
+                        return this.ApplyNetworkTime(time, token, startup);
                     }
                 }
 
                 token.ThrowIfCancellationRequested();
-                LogPrintln("Timeout occurred while fetching network time. Please check the logs for details.", WINtpError.Timeout);
+                LogPrintln("取时超时", "本轮在超时时间内未能从任何服务器获取有效时间。", WINtpError.Timeout, EventLogEntryType.Error);
                 return false;
             }
             finally
@@ -818,7 +918,7 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         }
         catch (Exception e)
         {
-            LogPrintln($"Time synchronization failed: {e.Message}", WINtpError.TimeUpdate);
+            LogPrintln("校时异常", $"时间同步异常：{e.Message}", WINtpError.TimeUpdate, EventLogEntryType.Error);
             return false;
         }
     }
@@ -829,26 +929,19 @@ public class WINtp(WINtp.WINtpServiceConfig serviceConfig, int netTimeout) : Sys
         if (serviceConfig.Verbose)
         {
             StringBuilder info = new();
-            info.AppendLine($"Verbose: {serviceConfig.Verbose}");
-            info.AppendLine($"SyncMode: {serviceConfig.SyncMode}");
-            info.AppendLine($"HighPrecisionSupported: {serviceConfig.HighPrecisionSupported}");
-            info.AppendLine($"UseSsl: {serviceConfig.UseSsl}");
-            info.AppendLine($"Timeout: {serviceConfig.Timeout}");
-            info.AppendLine($"NetworkTimeout: {serviceConfig.NetworkTimeout}");
-            info.AppendLine($"Delay: {serviceConfig.Delay}");
-            info.AppendLine($"Agreement: {serviceConfig.Agreement}");
-            info.AppendLine($"DisableWin32Time: {serviceConfig.DisableWin32Time}");
-            info.AppendLine($"UserAgent: {serviceConfig.UserAgent}");
+            info.AppendLine($"同步模式={serviceConfig.SyncMode}, 高精度支持={serviceConfig.HighPrecisionSupported}, 协议={serviceConfig.Agreement}, SSL={serviceConfig.UseSsl}, 禁用Win32Time={serviceConfig.DisableWin32Time}");
+            info.Append($"间隔={serviceConfig.Delay}s, 取时超时={serviceConfig.Timeout}ms, 网络超时={serviceConfig.NetworkTimeout}ms, 偏移={serviceConfig.Offset}s, 容差={serviceConfig.DeviationOffset}s");
             if (hosts != null)
             {
                 foreach (var item in hosts)
                 {
-                    info.AppendLine($"Server: {item.Key}, Type: {item.Value.Type} Priority: {item.Value.Priority}");
+                    info.Append($"\r\n服务器: {item.Key} (协议={(item.Value.Type == NtpRequestType ? "NTP" : "HTTP")}, 优先级={item.Value.Priority}, 启用={item.Value.Enabled})");
                 }
             }
 
-            Console.WriteLine(info.ToString());
-            LogPrintln(info.ToString(), 0);
+            string summary = info.ToString();
+            Console.WriteLine(summary);
+            LogPrintln("运行配置", summary);
         }
 
         var keyName = "SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters";

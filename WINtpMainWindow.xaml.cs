@@ -125,6 +125,33 @@ public partial class WINtpMainWindow : Window
             disableWin32TimeSyncCbx.IsChecked = config.DisableWin32Time;
         }
 
+        string DirectionText(int? direction) => en ? direction switch
+        {
+            1 => "higher value speeds up",
+            -1 => "higher value slows down",
+            0 => "unconfirmed",
+            _ => "pending",
+        } : WINtp.DescribePreciseDirection(direction);
+
+        void RefreshPreciseDirection()
+        {
+            try
+            {
+                var saved = WINtp.ReadSavedConfig();
+                preciseDirectionTbk.Text = en
+                    ? $"Precise direction: {DirectionText(saved?.HighPrecisionDirection)}\nCompatible direction: {DirectionText(saved?.LegacyDirection)}"
+                    : $"高精度调速方向：{DirectionText(saved?.HighPrecisionDirection)}\n兼容调速方向：{DirectionText(saved?.LegacyDirection)}";
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Runtime.Serialization.SerializationException)
+            {
+                preciseDirectionTbk.Text = en ? "Clock rate directions: unavailable" : "调速方向：无法读取";
+            }
+        }
+
+        RefreshPreciseDirection();
+        WinForms.Timer directionTimer = new() { Interval = 2000 };
+        directionTimer.Tick += (_, _) => RefreshPreciseDirection();
+        Loaded += (_, _) => directionTimer.Start();
         currentTimeDpk.CustomFormat = cl.DateTimeFormat.FullDateTimePattern;
         WinForms.Timer t = new() { Interval = 300, };
         t.Tick += (_, _) => currentTimeDpk.Value = DateTime.Now;
@@ -133,6 +160,7 @@ public partial class WINtpMainWindow : Window
         {
             Hide();
             t.Stop();
+            directionTimer.Dispose();
             Application.Current.Shutdown();
             Environment.Exit(0);
         };
@@ -168,6 +196,7 @@ public partial class WINtpMainWindow : Window
                 config.DisableWin32Time = disableWin32TimeSyncCbx.IsChecked == true;
                 config.Hosts = newHosts;
                 wintp.SaveConfig();
+                RefreshPreciseDirection();
             }
 
             RunAsBatFile(asm.Location, "wRestart.bat", errorMsg);
